@@ -1,7 +1,7 @@
 # Master-Thesis
 Quantitative Analysis of Generative AI Applications in Business Intelligence tools
 
-Here’s a clear, structured breakdown of project—what it’s about, what was done, and what actually came out of it.
+Here’s a clear, structured breakdown of the projec: what it’s about, what was done, and what actually came out of it.
 
 ---
 
