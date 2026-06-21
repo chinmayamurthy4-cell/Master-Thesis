@@ -1,0 +1,437 @@
+import pandas as pd
+import numpy as np
+import seaborn as sns
+import matplotlib.pyplot as plt
+from scipy.stats import pearsonr, spearmanr, kruskal
+from pathlib import Path
+from scipy import stats
+sns.set(style="whitegrid")
+# reading the xlsx file (pynb file in the same folder as the Excel file)
+file_path = Path(r"Impact of GenAI features on Business Intelligence Tools(1-23).xlsx")
+# Likert mapping
+LIKERT_MAP = {
+    "Strongly disagree": 1,
+    "Disagree": 2,
+    "Neutral": 3,
+    "Agree": 4,
+    "Strongly agree": 5
+}
+
+LIKERT_KEYS = set(LIKERT_MAP.keys())
+# reading the excel file
+df = pd.read_excel(file_path)
+df
+# Detect the mapped Likert columns
+def is_likert_col(series: pd.Series) -> bool:
+    vals = series.dropna().astype(str).str.strip()
+    if vals.empty:
+        return False
+    unique_vals = set(vals.unique())
+        # column is Likert if all non-null values are in our Likert map
+    return unique_vals.issubset(LIKERT_KEYS)
+
+likert_cols = [c for c in df.columns if is_likert_col(df[c])]
+
+print("Detected Likert columns:", len(likert_cols))
+for c in likert_cols:
+    print(" -", c)
+
+# Convert Likert to numeric (1-Strongly disagree and 5- Strongly agree)
+df_likert = df[likert_cols].replace(LIKERT_MAP)
+df_likert = df_likert.apply(pd.to_numeric, errors="coerce")
+df_likert
+df_likert.to_excel('linkert.xlsx', index=False)
+# converting questions to IDs due to the length of questions
+new_column_names = {
+    old_name: f"Question {i+1}"
+    for i, old_name in enumerate(df_likert.columns)
+}
+df_likert = df_likert.rename(columns=new_column_names)
+df_likert
+# Lookup table for the questions that is renamed.
+question_lookup = pd.DataFrame({
+    "Question_ID": list(new_column_names.values()),
+    "Original_Question_Text": list(new_column_names.keys())
+})
+
+question_lookup
+
+# Descriptive stats per question
+desc_q = pd.DataFrame({
+    "Question_ID": list(new_column_names.values()), 
+    "n": df_likert.notna().sum(),
+    "mean": df_likert.mean(),
+    "std": df_likert.std(),
+    "median": df_likert.median(),
+    "min": df_likert.min(),
+    "max": df_likert.max(),
+}).round(3).sort_values("mean", ascending=False)
+desc_q
+desc_q.to_excel('Stats.xlsx', index=False)
+# Cronbach's alpha function
+def cronbach_alpha(df_items: pd.DataFrame) -> float:
+    """
+    Cronbach's alpha for a set of items (columns).
+    Uses listwise deletion (drops rows with any NaN in the selected items).
+    """
+    x = df_items.dropna()
+    k = x.shape[1]
+    if k < 2 or x.shape[0] < 2:
+        return np.nan
+
+    item_vars = x.var(axis=0, ddof=1)
+    total_var = x.sum(axis=1).var(ddof=1)
+
+    if total_var == 0:
+        return np.nan
+
+    alpha = (k / (k - 1)) * (1 - item_vars.sum() / total_var)
+    return float(alpha)
+
+# Define constructs 
+# NOTE: Baseline excludes Q3 (reverse item)
+construct_items = {
+    "H1 – NLQ Efficiency": ["Question 5", "Question 8", "Question 15", "Question 14"],
+    "H2 – AI Data Storytelling": ["Question 6", "Question 14"],
+    "H3 – Trust & Perceived Accuracy": ["Question 11", "Question 12", "Question 13"],
+    "Adoption Intention": ["Question 7", "Question 9", "Question 10", "Question 16"],
+    "Baseline BI Context": ["Question 1", "Question 2", "Question 4"],  # Q3 excluded (reverse item)
+}
+
+# Sanity check: make sure these columns exist
+missing = {k: [c for c in v if c not in df_likert.columns] for k, v in construct_items.items()}
+missing = {k: v for k, v in missing.items() if len(v) > 0}
+if missing:
+    raise ValueError(f"Some construct columns are missing from df_likert: {missing}")
+
+# Build construct composite scores per respondent 
+construct_scores = pd.DataFrame({
+    name: df_likert[cols].mean(axis=1)
+    for name, cols in construct_items.items()
+})
+
+construct_scores.head()
+
+# Construct-level descriptives
+construct_desc = pd.DataFrame({
+    "Construct": list(construct_items.keys()),
+    "Questions_Used": [", ".join(v) for v in construct_items.values()],
+    "Mean": [construct_scores[c].mean() for c in construct_items.keys()],
+    "SD": [construct_scores[c].std(ddof=1) for c in construct_items.keys()],
+    "Median": [construct_scores[c].median() for c in construct_items.keys()],
+}).round(3)
+
+construct_desc
+# calculation of Cronbach's alpha and table generation
+alpha_rows = []
+for name, cols in construct_items.items():
+    # Usually, alpha is reported only for multi-item constructs (>=2 items)
+    alpha = cronbach_alpha(df_likert[cols])
+    alpha_rows.append({
+        "Construct": name,
+        "Items": ", ".join(cols),
+        "n (items)": len(cols),
+        "Cronbach's α": np.round(alpha, 3)
+    })
+
+alpha_table = pd.DataFrame(alpha_rows)
+
+# exclude Baseline from alpha reporting, uncomment:
+# alpha_table = alpha_table[alpha_table["Construct"] != "Baseline BI Context"]
+
+alpha_table
+# Pearson + Spearman correlations with Adoption Intention 
+target = "Adoption Intention"
+predictors = [
+    ("H1", "H1 – NLQ Efficiency"),
+    ("H2", "H2 – AI Data Storytelling"),
+    ("H3", "H3 – Trust & Perceived Accuracy"),
+    ("—", "Baseline BI Context"),
+]
+
+corr_rows = []
+
+for hyp_label, pred in predictors:
+    # Pairwise drop missing
+    pair = construct_scores[[pred, target]].dropna()
+    n_pair = len(pair)
+
+    r, p_r = pearsonr(pair[pred], pair[target])
+    rho, p_rho = spearmanr(pair[pred], pair[target])
+
+    corr_rows.append({
+        "Hypothesis": hyp_label,
+        "Predictor": pred,
+        "n": n_pair,
+        "Pearson r": np.round(r, 3),
+        "p (Pearson)": np.round(p_r, 3),
+        "Spearman ρ": np.round(rho, 3),
+        "p (Spearman)": np.round(p_rho, 3),
+    })
+
+corr_table = pd.DataFrame(corr_rows)
+corr_table
+# grouping the roles 
+role_group_map = {
+    # Business
+    "Data Product Owner": "Business",
+    "Backoffice retail sales": "Business",
+    "BUSINESS ANALYST": "Business",
+    "business partner LME": "Business",
+    "Senior BU PPM Partner": "Business",
+    "Product Marketing Manager": "Business",
+    "Head of Marketing": "Business",
+    "Analytics Expert / Co-PM": "Business",
+    "Data Analytics Expert (extern)": "Business",
+
+    # Technical
+    "Senior Data Solution Engineer": "Technical",
+    "Data Solution Engineer": "Technical",
+    "Solution Engineer": "Technical",
+    "Senior AI Solution Engineer": "Technical",
+    "Senior Ai Solution Engineer": "Technical",
+
+    # Management
+    "Transformation Manager": "Management",
+    "Senior Transformation MAnager": "Management",
+    "Head of ASB": "Management",
+    "MD MB Energy Kft. Hungary": "Management",
+    "MBE Hungary CFO": "Management",
+    "Director LME": "Management",
+    "Director": "Management",
+    "Head of Reporting": "Management",
+    "Team Lead Digital Innovation & Analytics": "Management"
+}
+
+# Kruskal–Wallis test
+results = []
+
+groups = ["Business", "Technical", "Management"]
+
+# sample sizes for header
+group_ns = {
+    g: construct_scores[construct_scores["role_group"] == g].shape[0]
+    for g in groups
+}
+
+for construct in construct_scores.columns:
+    
+    if construct == "role_group":
+        continue
+    
+    data = {}
+    
+    # collect group values
+    group_values = []
+    
+    for g in groups:
+        values = construct_scores.loc[
+            construct_scores["role_group"] == g, construct
+        ].dropna()
+        
+        data[g] = round(values.median(), 2)
+        group_values.append(values)
+    
+    # run Kruskal–Wallis
+    H, p = kruskal(*group_values)
+    
+    results.append({
+        "Construct": construct,
+        f"Business (n={group_ns['Business']})": data["Business"],
+        f"Technical (n={group_ns['Technical']})": data["Technical"],
+        f"Management (n={group_ns['Management']})": data["Management"],
+        "H-statistic": round(H, 2),
+        "p-value": round(p, 3)
+    })
+
+kw_summary = pd.DataFrame(results)
+kw_summary
+# EXTRACT NLQ + STORYTELLING (by name contains)
+def find_col_contains(keyword: str):
+    matches = [c for c in likert_cols if keyword.lower() in str(c).lower()]
+    return matches
+
+nlq_cols = find_col_contains("Question 5")
+story_cols = find_col_contains("Question 6")
+
+nlq_desc = desc_q.loc[nlq_cols] if nlq_cols else pd.DataFrame()
+story_desc = desc_q.loc[story_cols] if story_cols else pd.DataFrame()
+# file path to save the plots for further use
+plots_dir = Path("thesis_plots")
+plots_dir.mkdir(exist_ok=True)
+role_col = "What is your role at MB Energy"
+story_col = "Question 6"
+plot_df = df_likert.join(df[role_col])
+sns.boxplot(
+    data=plot_df,
+    x=role_col,
+    y=story_col
+)
+plt.ylabel("Agreement (1–5)")
+plt.xlabel("Role")
+plt.title("Role-based Perception of Automated Data Storytelling")
+plt.xticks(rotation=30)
+plt.tight_layout()
+# plt.savefig(plots_dir / "ADS_by_role.png", dpi=300, bbox_inches="tight")
+plt.show()
+role_col = "What is your role at MB Energy"
+story_col = "Question 5"
+plot_df = df_likert.join(df[role_col])
+sns.boxplot(
+    data=plot_df,
+    x=role_col,
+    y=story_col
+)
+plt.ylabel("Agreement (1–5)")
+plt.xlabel("Role")
+plt.title("Role-based Perception of Natural Language querying")
+plt.xticks(rotation=30)
+plt.tight_layout()
+# plt.savefig(plots_dir / "NLQ_by_role.png", dpi=300, bbox_inches="tight")
+plt.show()
+df["Role_Group"] = df["What is your role at MB Energy"].map(role_group_map)
+unmapped_roles = df[df["Role_Group"].isna()]["What is your role at MB Energy"].unique()
+print("Unmapped roles:", unmapped_roles)
+plot_df = df_likert.join(df["Role_Group"])
+
+sns.boxplot(
+    data=plot_df,
+    x="Role_Group",
+    y="Question 6"
+)
+plt.ylabel("Agreement (1–5)")
+plt.title("Perception of Automated Data Storytelling by Role Group")
+plt.tight_layout()
+# plt.savefig(plots_dir / "ADS_by_Groupped_roles.png", dpi=300, bbox_inches="tight")
+plt.show()
+plot_df = df_likert.join(df["Role_Group"])
+
+sns.boxplot(
+    data=plot_df,
+    x="Role_Group",
+    y="Question 5"
+)
+plt.ylabel("Agreement (1–5)")
+plt.title("Perception of NLQ by Role Group")
+plt.tight_layout()
+# plt.savefig(plots_dir / "NLQ_by_Groupped_role.png", dpi=300, bbox_inches="tight")
+plt.show()
+mean_scores = df_likert.mean().sort_values(ascending=False)
+
+plt.figure(figsize=(10, 5))
+mean_scores.plot(kind="bar")
+plt.axhline(3, linestyle="--", color="grey")
+plt.ylabel("Mean agreement (1–5)")
+plt.title("Mean Agreement Across GenAI Survey Items")
+plt.xticks(rotation=45, ha="right")
+plt.tight_layout()
+# plt.savefig(plots_dir / "Mean_Agreement_on_GenAI.png", dpi=300, bbox_inches="tight")
+plt.show()
+
+def qids_containing(keyword: str) -> list[str]:
+    mask = question_lookup["Original_Question_Text"].str.contains(keyword, case=False, na=False)
+    return question_lookup.loc[mask, "Question_ID"].tolist()
+
+# Example: find NLQ and Storytelling items automatically
+nlq_qids = qids_containing("Natural Language")
+story_qids = qids_containing("Storytelling")
+print("NLQ:", nlq_qids)
+print("Storytelling:", story_qids)
+df["What are the BI tools you use?"].value_counts(normalize=True) * 100
+df["What are the BI tools you use?"].value_counts().plot(kind="bar")
+plt.ylabel("Number of respondents")
+plt.xticks(rotation=45, ha="right")
+plt.title("BI Tools used")
+# plt.savefig(plots_dir / "BI_tools_used.png", dpi=300, bbox_inches="tight")
+plt.show()
+
+df["GenAI features would reduce my need to depend on technical experts."].value_counts(normalize=True) * 100
+df["GenAI features would reduce my need to depend on technical experts."].value_counts().plot(kind="bar")
+plt.ylabel("Number of respondents")
+plt.title("Dependency on Subject Matter Experts")
+# plt.savefig(plots_dir / "Dependency_on_SMEs.png", dpi=300, bbox_inches="tight")
+plt.show()
+# Using construct_desc created earlier
+plt.figure(figsize=(8, 5))
+
+plt.bar(construct_desc["Construct"], construct_desc["Mean"])
+
+plt.xlabel("Construct")
+plt.ylabel("Mean Score")
+plt.title("Construct-Level Mean Agreement Scores")
+
+plt.ylim(1, 5)
+plt.xticks(rotation=30)
+plt.grid(axis='y', alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+# Prepare correlation values
+labels = corr_table["Predictor"]
+pearson_vals = corr_table["Pearson r"]
+spearman_vals = corr_table["Spearman ρ"]
+
+x = range(len(labels))
+width = 0.35
+
+plt.figure(figsize=(8, 5))
+
+plt.bar(x, pearson_vals, width, label="Pearson r")
+plt.bar([i + width for i in x], spearman_vals, width, label="Spearman ρ")
+
+plt.xlabel("Predictor Construct")
+plt.ylabel("Correlation with Adoption Intention")
+plt.title("Correlation of Constructs with Adoption Intention")
+
+plt.xticks([i + width/2 for i in x], labels, rotation=30)
+plt.ylim(0, 1)
+
+plt.legend()
+plt.grid(axis='y', alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+
+plt.figure(figsize=(10, 5))
+
+plt.boxplot(
+    [construct_scores[c].dropna() for c in construct_scores.columns],
+    labels=construct_scores.columns
+)
+
+plt.title("Distribution of Construct Scores")
+plt.ylabel("Score")
+
+plt.xticks(rotation=30)
+plt.grid(axis='y', alpha=0.3)
+
+plt.tight_layout()
+plt.show()
+import numpy as np
+
+target = "Adoption Intention"
+
+for pred in construct_items.keys():
+    if pred == target:
+        continue
+
+    data = construct_scores[[pred, target]].dropna()
+
+    x = data[pred]
+    y = data[target]
+
+    plt.figure(figsize=(6, 5))
+    plt.scatter(x, y)
+
+    # regression line
+    m, b = np.polyfit(x, y, 1)
+    plt.plot(x, m*x + b)
+
+    plt.xlabel(pred)
+    plt.ylabel(target)
+    plt.title(f"{pred} vs Adoption Intention")
+
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
